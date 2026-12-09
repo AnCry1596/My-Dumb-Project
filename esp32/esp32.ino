@@ -1,10 +1,11 @@
-// SmartDoor ESP32 firmware — polls the Next.js dashboard for alarmed/disalarmed state
-// and posts every door event to it. No MQTT: all control now lives on the server
-// (manual alarm/disalarm, one-off "disalarm until", recurring weekly schedule).
+// SmartDoor ESP32 firmware — maintains a persistent WebSocket connection to the
+// Rust SmartDoor backend for instant alarmed/disalarmed state updates, real-time
+// online/offline presence, pairing claim, and door event logging.
 //
 // Libraries needed (Arduino IDE > Tools > Manage Libraries):
 //   "WiFiManager" by tzapu
-//   "ArduinoJson" by Benoit Blanchon
+//   "ArduinoJson" by Benoit Blanchon (v7+)
+//   "WebSockets" by Markus Sattler (Links2004/arduinoWebSockets)
 //   "LiquidCrystal" is bundled with Arduino IDE, no install needed
 //
 // Wiring:
@@ -18,29 +19,26 @@
 //
 // First-boot setup: device starts its own WiFi AP "SmartDoor-Setup" (no password).
 // Connect to it, a captive portal page opens automatically. Enter your home WiFi
-// and the 6-digit pairing code shown on the dashboard's "Add device" page — that's
-// it, only two things to fill in. The dashboard URL always comes from
-// DEFAULT_DASHBOARD_URL below (edit it and reflash if you ever need a different
-// server; not exposed in the portal to keep setup simple and avoid typos).
-// The device generates its own random auth token locally (no need to type one in)
-// and registers it with the dashboard during the pairing claim. WiFiManager saves
-// WiFi creds to flash; this sketch saves the rest to Preferences. To re-run setup
-// later, hold BOOT (GPIO0) during power-on for 3s, or clear WiFi settings via
-// WiFiManager's portal.
+// and the 6-digit pairing code shown on the dashboard's "Devices" page — that's
+// it, only two things to fill in. The server URL comes from DEFAULT_SERVER_URL
+// below (supports ws://, wss://, http://, or https:// — edit and reflash if you
+// ever move servers).
+// The device generates its own random auth token locally and registers it with
+// the server over WebSocket on first connect using the pairing code. WiFiManager
+// saves WiFi creds to flash; this sketch saves deviceId, deviceToken, and any
+// pending pairing code to Preferences. To re-run setup later, hold BOOT (GPIO0)
+// during power-on for 3s.
 //
-// Alarmed state comes from the dashboard, polled every STATE_POLL_MS. While disalarmed
-// (by manual toggle, one-off override, or recurring schedule), the door sensor still
-// reports every open/close to the dashboard as usual — the server decides whether
-// that's alarm-worthy based on its own schedule, and only the local buzzer/LED are
-// silenced here. Nothing about logging changes based on alarmed state.
+// Alarmed state is pushed from the server in real time over WebSocket whenever
+// an owner/controller toggles it, sets a quick disalarm override, or a weekly
+// schedule window starts/ends. Local buzzer control runs directly off HALL_PIN
+// and the cached `alarmed` flag so it reacts instantly even if WiFi drops.
 
 #define USE_LCD 1
 
 #include <WiFi.h>
-#include <WiFiClient.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #include <WiFiManager.h>
+#include <WebSocketsClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <time.h>
@@ -49,48 +47,46 @@
 #endif
 #include <string.h>
 
-const int LOCK_LED_PIN = 2;   // ponytail: onboard LED stands in for real lock, swap to relay/servo pin when hardware arrives
-const int HALL_PIN     = 4;   // A3144 OUT, open-collector, LOW = magnet present = door closed
-const int BUZZER_PIN   = 15;  // active buzzer, HIGH = on
+const int LOCK_LED_PIN = 2;     // onboard LED stands in for real lock actuator
+const int HALL_PIN     = 4;     // A3144 OUT, open-collector, LOW = magnet present = door closed
+const int BUZZER_PIN   = 15;    // active buzzer, HIGH = on
 const int SETUP_BUTTON_PIN = 0; // BOOT button on most ESP32 dev boards
-const unsigned long STATE_POLL_MS = 5000; // how often to ask the dashboard for alarmed/disalarmed state
 
-// ponytail: locked to the local dev server for testing — switch to your public https:// URL once hosted
-// const char* DEFAULT_DASHBOARD_URL = "http://192.168.79.2:3000";
-const char* DEFAULT_DASHBOARD_URL = "https://smartdoor.annnekkk.com";
+const unsigned long WIFI_RETRY_MS = 5000;
+const unsigned long SENSOR_DEBOUNCE_MS = 150;
+const unsigned long LCD_CYCLE_MS = 4000;
+
+// Local dev example: "ws://192.168.79.2:3001"
+// Hosted example:    "wss://smartdoor.annnekkk.com" (also accepts https:// / http://)
+const char* DEFAULT_SERVER_URL = "wss://smartdoor.annnekkk.com";
 
 Preferences prefs;
-String deviceId;          // stable per-chip id, generated once
-String dashboardUrl;      // e.g. https://your-dashboard.example.com  (no trailing slash)
-String deviceToken;       // random secret this device generates itself, registered with the dashboard at claim time
+WebSocketsClient webSocket;
 
-// A trailing slash here would turn "url + /api/log" into a double slash, which
-// servers/proxies commonly 308-redirect — and HTTPClient doesn't handle that
-// redirect cleanly for POST bodies. Applied everywhere dashboardUrl gets set.
-String stripTrailingSlash(String url) {
-  while (url.endsWith("/")) url.remove(url.length() - 1);
-  return url;
-}
+String deviceId;         // stable per-chip id, generated once
+String deviceToken;      // random secret this device generates itself, registered at claim time
+String pendingClaimCode; // non-empty after captive portal until server confirms "claimed"
 
-String generateToken() {
-  String t;
-  for (int i = 0; i < 32; i++) t += "0123456789abcdef"[esp_random() % 16];
-  return t;
-}
+bool wsConnected = false;
+bool wsAuthed = false;
+bool alarmed = true;     // last known alarmed state pushed from server
+bool lastDoorOpen = false;
+bool rawDoorSample = false;
+unsigned long lastDoorSampleChange = 0;
+unsigned long lastWifiReconnect = 0;
+unsigned long lastRow1Cycle = 0;
+bool row1ShowingWifi = false; // row 0 alternates between door state and WiFi signal/IP
 
-WiFiClient plainClient;      // used when dashboardUrl is http:// (local testing)
-WiFiClientSecure espClient;  // used when dashboardUrl is https:// (hosted)
+// Small ring buffer so door events triggered during a brief WiFi/WS reconnect aren't lost.
+struct PendingEvent {
+  String event;
+  String time;
+};
+const int EVENT_QUEUE_CAP = 8;
+PendingEvent eventQueue[EVENT_QUEUE_CAP];
+int eventQueueHead = 0;
+int eventQueueCount = 0;
 
-// HTTPClient's begin() needs a client that matches the URL's scheme — a
-// WiFiClientSecure can't speak plain http://. Picks the right one so dashboardUrl
-// can be switched between local testing and a real hosted URL without code changes.
-bool beginDashboardRequest(HTTPClient& http, const String& path) {
-  String url = dashboardUrl + path;
-  bool ok = url.startsWith("https://") ? http.begin(espClient, url) : http.begin(plainClient, url);
-  http.setTimeout(3000); // ponytail: fail fast if the server is unreachable instead of blocking loop() for the platform default
-  http.setConnectTimeout(3000);
-  return ok;
-}
 #if USE_LCD
 LiquidCrystal lcd(13, 12, 14, 27, 26, 25); // RS, E, D4, D5, D6, D7
 
@@ -101,19 +97,61 @@ byte ICON_BELL[8]        = {0b00100, 0b01110, 0b01110, 0b01110, 0b11111, 0b00000
 byte ICON_WIFI[8]        = {0b00000, 0b01110, 0b10001, 0b00100, 0b01010, 0b00000, 0b00100, 0b00000};
 #endif
 
-bool alarmed = true;      // last known state from the dashboard
-bool lastDoorOpen = false;
-unsigned long lastStatePoll = 0;
-unsigned long lastRow1Cycle = 0;
-bool row1ShowingWifi = false; // row 1 alternates between door state and WiFi signal/IP
+String stripTrailingSlash(String url) {
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  return url;
+}
+
+String generateToken() {
+  String t;
+  t.reserve(32);
+  for (int i = 0; i < 32; i++) t += "0123456789abcdef"[esp_random() % 16];
+  return t;
+}
 
 String isoTimestamp() {
   time_t now = time(nullptr);
+  if (now < 100000) return ""; // NTP not synced yet — server will stamp its own UTC time
   struct tm t;
   gmtime_r(&now, &t);
   char buf[25];
   strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &t);
   return String(buf);
+}
+
+// Parses ws://, wss://, http://, or https:// URLs into host, port, SSL flag, and /ws/device path.
+void parseServerUrl(const String& rawUrl, bool& useSSL, String& host, uint16_t& port, String& path) {
+  String url = stripTrailingSlash(rawUrl);
+  useSSL = false;
+  port = 80;
+
+  if (url.startsWith("wss://")) {
+    useSSL = true;
+    port = 443;
+    url.remove(0, 6);
+  } else if (url.startsWith("https://")) {
+    useSSL = true;
+    port = 443;
+    url.remove(0, 8);
+  } else if (url.startsWith("ws://")) {
+    url.remove(0, 5);
+  } else if (url.startsWith("http://")) {
+    url.remove(0, 7);
+  }
+
+  int slashIdx = url.indexOf('/');
+  String hostPort = (slashIdx >= 0) ? url.substring(0, slashIdx) : url;
+  String basePath = (slashIdx >= 0) ? stripTrailingSlash(url.substring(slashIdx)) : "";
+
+  int colonIdx = hostPort.indexOf(':');
+  if (colonIdx >= 0) {
+    host = hostPort.substring(0, colonIdx);
+    port = (uint16_t)hostPort.substring(colonIdx + 1).toInt();
+  } else {
+    host = hostPort;
+  }
+
+  path = basePath.endsWith("/ws/device") ? basePath : (basePath + "/ws/device");
 }
 
 void showLcdLine(int row, const char* text) {
@@ -129,8 +167,39 @@ void showLine2(const char* text) {
   showLcdLine(1, text);
 }
 
+void showAlarmRow(bool isAlarmed) {
+  Serial.println(isAlarmed ? "Alarm: ON" : "Alarm: OFF");
+#if USE_LCD
+  lcd.setCursor(0, 1);
+  lcd.write((uint8_t)2); // bell icon, slot 2
+  String text = isAlarmed ? " Alarm: ON" : " Alarm: OFF";
+  lcd.print(text);
+  for (int i = text.length() + 1; i < 16; i++) lcd.print(' ');
+#endif
+}
+
+void showDoorRow(bool isOpen) {
+#if USE_LCD
+  lcd.setCursor(0, 0);
+  lcd.write((uint8_t)(isOpen ? 0 : 1));
+  String text = isOpen ? " Door: OPEN" : " Door: CLOSED";
+  lcd.print(text);
+  for (int i = text.length() + 1; i < 16; i++) lcd.print(' ');
+#endif
+}
+
+void showWifiRow(int row) {
+#if USE_LCD
+  lcd.setCursor(0, row);
+  lcd.write((uint8_t)3); // wifi icon, slot 3
+  String line = String(WiFi.RSSI()) + "dBm " + WiFi.localIP().toString();
+  if (line.length() > 15) line = line.substring(0, 15);
+  lcd.print(line);
+  for (int i = line.length(); i < 15; i++) lcd.print(' ');
+#endif
+}
+
 // Blocking scroll, only used in the setup portal (nothing else is competing for the LCD then).
-// Pads with 3 trailing spaces as a gap before it loops back to the start.
 void scrollLine(int row, const String& text, int cycles, int stepDelayMs) {
 #if USE_LCD
   String padded = text + "   ";
@@ -147,113 +216,202 @@ void scrollLine(int row, const String& text, int cycles, int stepDelayMs) {
 #endif
 }
 
-void showWifiRow(int row) {
-#if USE_LCD
-  lcd.setCursor(0, row);
-  lcd.write((uint8_t)3); // wifi icon, slot 3
-  String line = String(WiFi.RSSI()) + "dBm " + WiFi.localIP().toString();
-  if (line.length() > 15) line = line.substring(0, 15);
-  lcd.print(line);
-  for (int i = line.length(); i < 15; i++) lcd.print(' ');
-#endif
+// ---- WebSocket messaging ----
+
+void sendWsJson(const JsonDocument& doc) {
+  String out;
+  serializeJson(doc, out);
+  webSocket.sendTXT(out);
 }
 
-// Fire-and-forget: logs one event via the dashboard's API, does not block the door logic on failure.
-// Always sends alarm:false — the server independently recomputes whether this is alarm-worthy
-// from its own schedule/override state, which is the authority, not this device's local `alarmed` copy.
-void logToMongo(const char* event) {
-  if (WiFi.status() != WL_CONNECTED || dashboardUrl.isEmpty()) return;
-
-  String body = String("{\"time\":\"") + isoTimestamp() +
-    "\",\"event\":\"" + event +
-    "\",\"deviceId\":\"" + deviceId + "\"}";
-
-  HTTPClient http;
-  beginDashboardRequest(http, "/api/log");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("x-device-token", deviceToken);
-  int code = http.POST(body);
-  Serial.println("Log [" + String(event) + "] -> HTTP " + String(code));
-  http.end();
+void sendClaimMessage() {
+  JsonDocument doc;
+  doc["type"] = "claim";
+  doc["deviceId"] = deviceId;
+  doc["claimCode"] = pendingClaimCode;
+  doc["token"] = deviceToken;
+  Serial.println("[WS] Sending pairing claim...");
+  sendWsJson(doc);
 }
 
-// Polls the dashboard for current alarmed/disalarmed state. Called on a timer from loop()
-// so schedule/override/manual-toggle changes made on the dashboard reach the device
-// within STATE_POLL_MS, without needing MQTT or any inbound connection to the device.
-void pollState() {
-  if (WiFi.status() != WL_CONNECTED || dashboardUrl.isEmpty()) return;
+void sendAuthMessage() {
+  JsonDocument doc;
+  doc["type"] = "auth";
+  doc["deviceId"] = deviceId;
+  doc["token"] = deviceToken;
+  Serial.println("[WS] Sending auth...");
+  sendWsJson(doc);
+}
 
-  HTTPClient http;
-  beginDashboardRequest(http, "/api/devices/state?deviceId=" + deviceId);
-  http.addHeader("x-device-token", deviceToken);
-  int code = http.GET();
-  if (code == 200) {
-    JsonDocument doc;
-    if (deserializeJson(doc, http.getString()) == DeserializationError::Ok) {
-      alarmed = doc["alarmed"] | true;
-      Serial.println(alarmed ? "Alarm: ON" : "Alarm: OFF");
-#if USE_LCD
-      lcd.setCursor(0, 1);
-      lcd.write((uint8_t)2);
-      String text = alarmed ? " Alarm: ON" : " Alarm: OFF";
-      lcd.print(text);
-      for (int i = text.length() + 1; i < 16; i++) lcd.print(' ');
-#endif
-    }
-  } else {
-    Serial.println("State poll -> HTTP " + String(code));
+void sendEventNow(const String& eventName, const String& timestamp) {
+  JsonDocument doc;
+  doc["type"] = "event";
+  doc["event"] = eventName;
+  if (!timestamp.isEmpty()) {
+    doc["time"] = timestamp;
   }
-  http.end();
+  Serial.println("[WS] Sending event: " + eventName);
+  sendWsJson(doc);
 }
 
-void showDoorRow(bool isOpen) {
-#if USE_LCD
-  lcd.setCursor(0, 0);
-  lcd.write((uint8_t)(isOpen ? 0 : 1));
-  String text = isOpen ? " Door: OPEN" : " Door: CLOSED";
-  lcd.print(text);
-  for (int i = text.length() + 1; i < 16; i++) lcd.print(' ');
-#endif
+void enqueueEvent(const char* eventName) {
+  String ts = isoTimestamp();
+  if (wsAuthed && wsConnected) {
+    sendEventNow(String(eventName), ts);
+    return;
+  }
+
+  // Buffer event until WebSocket reconnects and authenticates
+  if (eventQueueCount == EVENT_QUEUE_CAP) {
+    eventQueueHead = (eventQueueHead + 1) % EVENT_QUEUE_CAP;
+    eventQueueCount--;
+  }
+  int tail = (eventQueueHead + eventQueueCount) % EVENT_QUEUE_CAP;
+  eventQueue[tail].event = eventName;
+  eventQueue[tail].time = ts;
+  eventQueueCount++;
+  Serial.println("[WS] Queued offline event: " + String(eventName));
+}
+
+void flushPendingEvents() {
+  while (wsAuthed && wsConnected && eventQueueCount > 0) {
+    PendingEvent& item = eventQueue[eventQueueHead];
+    sendEventNow(item.event, item.time);
+    eventQueueHead = (eventQueueHead + 1) % EVENT_QUEUE_CAP;
+    eventQueueCount--;
+  }
+}
+
+void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_DISCONNECTED:
+      if (wsConnected) {
+        Serial.println("[WS] Disconnected — will auto-reconnect");
+      }
+      wsConnected = false;
+      wsAuthed = false;
+      break;
+
+    case WStype_CONNECTED:
+      Serial.printf("[WS] Connected to %s\n", payload ? (const char*)payload : "");
+      wsConnected = true;
+      wsAuthed = false;
+      if (!pendingClaimCode.isEmpty()) {
+        sendClaimMessage();
+      } else {
+        sendAuthMessage();
+      }
+      break;
+
+    case WStype_TEXT: {
+      JsonDocument doc;
+      DeserializationError err = deserializeJson(doc, payload, length);
+      if (err) {
+        Serial.println("[WS] Failed to parse JSON: " + String(err.c_str()));
+        return;
+      }
+
+      const char* msgType = doc["type"] | "";
+      if (strcmp(msgType, "claimed") == 0) {
+        Serial.println("[WS] Pairing claimed! Device name: " + String(doc["name"] | ""));
+        pendingClaimCode = "";
+        prefs.remove("pendingClaim");
+        wsAuthed = true;
+        alarmed = doc["alarmed"] | true;
+        showAlarmRow(alarmed);
+        flushPendingEvents();
+      } else if (strcmp(msgType, "claim_error") == 0) {
+        Serial.println("[WS] Pairing claim rejected: " + String(doc["error"] | "unknown"));
+        pendingClaimCode = "";
+        prefs.remove("pendingClaim");
+        showLine2("Claim failed");
+      } else if (strcmp(msgType, "state") == 0) {
+        wsAuthed = true;
+        alarmed = doc["alarmed"] | true;
+        showAlarmRow(alarmed);
+        flushPendingEvents();
+      } else if (strcmp(msgType, "ack") == 0) {
+        Serial.printf(
+          "[WS] Event ack: %s (alarm=%s)\n",
+          doc["event"] | "",
+          (doc["alarm"] | false) ? "true" : "false"
+        );
+      } else if (strcmp(msgType, "error") == 0) {
+        const char* code = doc["code"] | "";
+        const char* msg = doc["error"] | "";
+        Serial.printf("[WS] Server error [%s]: %s\n", code, msg);
+        if (strcmp(code, "unauthorized") == 0) {
+          wsAuthed = false;
+          showLine2("Unpaired device");
+        }
+      }
+      break;
+    }
+
+    case WStype_ERROR:
+      Serial.println("[WS] Transport error");
+      break;
+
+    case WStype_PING:
+    case WStype_PONG:
+    case WStype_BIN:
+    case WStype_FRAGMENT_TEXT_START:
+    case WStype_FRAGMENT_BIN_START:
+    case WStype_FRAGMENT:
+    case WStype_FRAGMENT_FIN:
+      break;
+  }
+}
+
+void startWebSocketClient() {
+  bool useSSL = false;
+  String host;
+  uint16_t port = 80;
+  String path;
+  parseServerUrl(DEFAULT_SERVER_URL, useSSL, host, port, path);
+
+  Serial.printf(
+    "[WS] Connecting to %s://%s:%u%s\n",
+    useSSL ? "wss" : "ws",
+    host.c_str(),
+    port,
+    path.c_str()
+  );
+
+  webSocket.onEvent(onWebSocketEvent);
+  webSocket.setReconnectInterval(3000);
+  // Active ping/pong heartbeat detects half-open TCP drops quickly on ESP32 TLS sockets.
+  webSocket.enableHeartbeat(15000, 5000, 2);
+
+  if (useSSL) {
+    // Empty fingerprint skips CA pinning (like WiFiClientSecure::setInsecure()),
+    // and empty protocol omits the default "arduino" Sec-WebSocket-Protocol header.
+    webSocket.beginSSL(host.c_str(), port, path.c_str(), "", "");
+  } else {
+    webSocket.begin(host.c_str(), port, path.c_str(), "");
+  }
 }
 
 void publishStatus(bool isOpen) {
   Serial.println(isOpen ? "Door: OPEN" : "Door: CLOSED");
   if (!row1ShowingWifi) showDoorRow(isOpen);
-  logToMongo(isOpen ? "DOOR_OPEN" : "DOOR_CLOSE");
+  enqueueEvent(isOpen ? "DOOR_OPEN" : "DOOR_CLOSE");
 }
 
-// Sends this device's id + the pairing code entered during setup to the dashboard,
-// linking it to whichever owner account generated that code. The dashboard clears
-// the pairing code after a successful claim, so retrying with a stale code just
-// fails harmlessly (the device stays "unclaimed" and logs won't show up under any
-// owner, but WiFi/local sensing/buzzer keep working regardless).
-//
-// Retries a few times: this is the very first HTTPS request the device makes right
-// after joining WiFi, and the first TLS connection immediately post-association can
-// fail (DNS/TLS stack not fully settled yet) even though the network is otherwise fine —
-// a transient failure here would otherwise silently leave the device unclaimed forever.
-void claimDeviceWithDashboard(const String& claimCode) {
-  if (dashboardUrl.isEmpty() || claimCode.isEmpty()) return;
-
-  for (int attempt = 1; attempt <= 4; attempt++) {
-    HTTPClient http;
-    beginDashboardRequest(http, "/api/devices/claim");
-    http.addHeader("Content-Type", "application/json");
-    String body = "{\"deviceId\":\"" + deviceId + "\",\"claimCode\":\"" + claimCode +
-      "\",\"token\":\"" + deviceToken + "\"}";
-    int code = http.POST(body);
-    Serial.println("Claim attempt " + String(attempt) + " -> HTTP " + String(code));
-    http.end();
-
-    if (code > 0) return; // got a real HTTP response (success or not) — stop retrying either way
-    delay(1500);
+void syncNtpTime() {
+  configTime(0, 0, "pool.ntp.org");
+  Serial.print("Syncing time");
+  unsigned long start = millis();
+  while (time(nullptr) < 100000 && millis() - start < 10000) {
+    delay(250);
+    Serial.print(".");
   }
+  Serial.println(time(nullptr) >= 100000 ? " done" : " timeout (will use server clock)");
 }
 
 // Runs the WiFiManager captive portal: device becomes its own WiFi AP ("SmartDoor-Setup"),
 // serves a config page with a pairing-code field alongside WiFiManager's own WiFi
-// SSID/password fields. Blocks until the user submits the form and WiFi connects
-// successfully (or times out and reboots to retry).
+// SSID/password fields.
 void runSetupPortal() {
   WiFiManager wm;
 
@@ -261,7 +419,7 @@ void runSetupPortal() {
   wm.setCustomHeadElement(
     "<style>body{text-align:center}</style>"
     "<p>Connect this device to your home WiFi, then enter the 6-digit pairing "
-    "code shown on the SmartDoor dashboard's \"Add device\" page.</p>"
+    "code shown on the SmartDoor dashboard's \"Devices\" page.</p>"
   );
 
   WiFiManagerParameter p_claim("claim", "Pairing Code (from dashboard)", "", 8);
@@ -285,19 +443,15 @@ void runSetupPortal() {
     ESP.restart();
   }
 
-  dashboardUrl = stripTrailingSlash(DEFAULT_DASHBOARD_URL);
-  String claimCode = String(p_claim.getValue());
-
-  prefs.putString("dashboardUrl", dashboardUrl);
+  String enteredCode = String(p_claim.getValue());
+  enteredCode.trim();
+  if (!enteredCode.isEmpty()) {
+    pendingClaimCode = enteredCode;
+    prefs.putString("pendingClaim", pendingClaimCode);
+  }
 
   Serial.println("WiFi connected, IP=" + WiFi.localIP().toString());
-
-  configTime(0, 0, "pool.ntp.org");
-  Serial.print("Syncing time");
-  while (time(nullptr) < 100000) { delay(500); Serial.print("."); }
-  Serial.println(" done");
-
-  if (!claimCode.isEmpty()) claimDeviceWithDashboard(claimCode);
+  syncNtpTime();
 }
 
 // Holding BOOT (GPIO0) for 3s at power-on forces the setup portal even if WiFi
@@ -340,13 +494,11 @@ void setup() {
     deviceToken = generateToken();
     prefs.putString("deviceToken", deviceToken);
   }
-  dashboardUrl = stripTrailingSlash(prefs.getString("dashboardUrl", DEFAULT_DASHBOARD_URL));
-
-  espClient.setInsecure(); // ponytail: skips CA verification for the dashboard's HTTPS cert like most ESP32 demos; pin it if this goes past a hobby project
+  pendingClaimCode = prefs.getString("pendingClaim", "");
 
   bool forceSetup = setupButtonHeld();
 
-  if (forceSetup || dashboardUrl.isEmpty()) {
+  if (forceSetup) {
     runSetupPortal();
   } else {
     WiFi.mode(WIFI_STA);
@@ -356,7 +508,7 @@ void setup() {
     while (WiFi.status() != WL_CONNECTED) {
       delay(500);
       Serial.print(".");
-      if (millis() - start > 15000) { // saved WiFi unreachable -> fall back to setup portal
+      if (millis() - start > 15000) {
         Serial.println(" failed, falling back to setup portal");
         runSetupPortal();
         break;
@@ -364,33 +516,33 @@ void setup() {
     }
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println(" connected, IP=" + WiFi.localIP().toString());
-      configTime(0, 0, "pool.ntp.org");
-      Serial.print("Syncing time");
-      while (time(nullptr) < 100000) { delay(500); Serial.print("."); }
-      Serial.println(" done");
+      syncNtpTime();
     }
   }
 
-  pollState();
-  showLine2("Ready");
+  lastDoorOpen = digitalRead(HALL_PIN) == HIGH;
+  rawDoorSample = lastDoorOpen;
+  showDoorRow(lastDoorOpen);
+  showLine2("Connecting WS...");
+
+  startWebSocketClient();
 }
 
 void loop() {
+  // Keep WebSocket responsive whenever WiFi is connected; retry WiFi non-blockingly if dropped.
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi dropped, reconnecting...");
-    WiFi.reconnect();
-    delay(3000);
-    return;
-  }
-
-  if (millis() - lastStatePoll > STATE_POLL_MS) {
-    lastStatePoll = millis();
-    pollState();
+    if (millis() - lastWifiReconnect > WIFI_RETRY_MS) {
+      lastWifiReconnect = millis();
+      Serial.println("WiFi dropped, reconnecting...");
+      WiFi.reconnect();
+    }
+  } else {
+    webSocket.loop();
   }
 
 #if USE_LCD
-  // Row 1 alternates between door state and WiFi signal/IP every 4s; row 2 (alarm) is untouched.
-  if (millis() - lastRow1Cycle > 4000) {
+  // Row 0 alternates between door state and WiFi signal/IP every 4s; row 1 (alarm) is untouched.
+  if (millis() - lastRow1Cycle > LCD_CYCLE_MS) {
     lastRow1Cycle = millis();
     row1ShowingWifi = !row1ShowingWifi;
     if (row1ShowingWifi) showWifiRow(0);
@@ -398,18 +550,21 @@ void loop() {
   }
 #endif
 
-  bool doorOpen = digitalRead(HALL_PIN) == HIGH; // no magnet nearby = door open
+  bool sample = digitalRead(HALL_PIN) == HIGH; // no magnet nearby = door open
 
-  // Drive the buzzer off the sensor immediately — before any network call — so it
-  // reacts instantly even if the dashboard is unreachable. Buzzer only sounds while
-  // alarmed; while disalarmed (manual/schedule/override) the door is still logged below,
-  // just silently.
-  digitalWrite(BUZZER_PIN, (doorOpen && alarmed) ? HIGH : LOW);
+  // Drive the buzzer off the sensor immediately — before any network work — so it
+  // reacts instantly even if the server or WiFi is unreachable.
+  digitalWrite(BUZZER_PIN, (sample && alarmed) ? HIGH : LOW);
 
-  if (doorOpen != lastDoorOpen) {
-    lastDoorOpen = doorOpen;
-    publishStatus(doorOpen); // network call — buzzer state above is already set regardless of how long this takes
+  if (sample != rawDoorSample) {
+    rawDoorSample = sample;
+    lastDoorSampleChange = millis();
   }
 
-  delay(200); // ponytail: simple debounce via poll interval, add proper debounce if the sensor chatters
+  if (sample != lastDoorOpen && (millis() - lastDoorSampleChange >= SENSOR_DEBOUNCE_MS)) {
+    lastDoorOpen = sample;
+    publishStatus(lastDoorOpen);
+  }
+
+  delay(10); // short yield so webSocket.loop() stays fast without starving idle task
 }
