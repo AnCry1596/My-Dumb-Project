@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use crate::{
     error::AppError,
     models::{
-        DeviceAccessRole, DeviceDoc, DoorLogResponse, LogDoc, PushKeys, PushSubscriptionDoc,
-        ScheduleRule, ShareRole, SharedUser, UserDoc,
+        DeviceAccessRole, DeviceDoc, DoorLogResponse, LogDoc, MobilePlatform, MobilePushTokenDoc,
+        PushKeys, PushSubscriptionDoc, ScheduleRule, ShareRole, SharedUser, UserDoc,
+        generate_wifi_config_code,
     },
 };
 
@@ -41,6 +42,8 @@ impl Db {
             ("logs", doc! { "deviceId": 1, "time": -1 }),
             ("pushSubscriptions", doc! { "ownerId": 1 }),
             ("pushSubscriptions", doc! { "endpoint": 1 }),
+            ("mobilePushTokens", doc! { "userId": 1 }),
+            ("mobilePushTokens", doc! { "token": 1 }),
         ];
 
         for (coll_name, keys) in index_tasks {
@@ -70,6 +73,10 @@ impl Db {
 
     fn push_subscriptions(&self) -> Collection<PushSubscriptionDoc> {
         self.db.collection("pushSubscriptions")
+    }
+
+    fn mobile_push_tokens(&self) -> Collection<MobilePushTokenDoc> {
+        self.db.collection("mobilePushTokens")
     }
 
     // ---- Users ----
@@ -211,6 +218,7 @@ impl Db {
             owner_id: owner_id.to_string(),
             name: name.to_string(),
             claim_code: Some(claim_code.to_string()),
+            wifi_config_code: None,
             token: None,
             created_at: Utc::now().to_rfc3339(),
             alarmed: true,
@@ -248,6 +256,7 @@ impl Db {
             .await?;
 
         let now = Utc::now().to_rfc3339();
+        let wifi_config_code = generate_wifi_config_code();
         self.devices()
             .update_one(
                 doc! { "_id": pending.id },
@@ -255,6 +264,7 @@ impl Db {
                     "$set": {
                         "deviceId": device_id,
                         "token": token,
+                        "wifiConfigCode": &wifi_config_code,
                         "lastSeenAt": &now,
                     },
                     "$unset": {
@@ -267,11 +277,63 @@ impl Db {
 
         pending.device_id = device_id.to_string();
         pending.token = Some(token.to_string());
+        pending.wifi_config_code = Some(wifi_config_code);
         pending.claim_code = None;
         pending.last_seen_at = Some(now);
         pending.offline_notified_at = None;
 
         Ok(Some(pending))
+    }
+
+    /// Ensures a paired device has a stored WiFi verification code (lazily backfilling
+    /// devices paired before this field existed).
+    pub async fn ensure_wifi_config_code(&self, device: &mut DeviceDoc) -> Result<String, AppError> {
+        if let Some(ref code) = device.wifi_config_code
+            && !code.trim().is_empty()
+        {
+            return Ok(code.clone());
+        }
+
+        let generated = generate_wifi_config_code();
+        self.devices()
+            .update_one(
+                doc! {
+                    "_id": device.id,
+                    "$or": [
+                        { "wifiConfigCode": { "$exists": false } },
+                        { "wifiConfigCode": mongodb::bson::Bson::Null },
+                        { "wifiConfigCode": "" },
+                    ]
+                },
+                doc! { "$set": { "wifiConfigCode": &generated } },
+            )
+            .await?;
+
+        if let Some(fresh) = self.get_device_by_object_id(&device.id.to_hex()).await?
+            && let Some(code) = fresh.wifi_config_code
+            && !code.trim().is_empty()
+        {
+            device.wifi_config_code = Some(code.clone());
+            return Ok(code);
+        }
+
+        device.wifi_config_code = Some(generated.clone());
+        Ok(generated)
+    }
+
+    pub async fn set_device_wifi_config_code(
+        &self,
+        object_id: ObjectId,
+        code: &str,
+    ) -> Result<bool, AppError> {
+        let res = self
+            .devices()
+            .update_one(
+                doc! { "_id": object_id },
+                doc! { "$set": { "wifiConfigCode": code } },
+            )
+            .await?;
+        Ok(res.matched_count > 0)
     }
 
     pub async fn mark_device_seen(&self, device_id: &str) -> Result<(), AppError> {
@@ -596,6 +658,67 @@ impl Db {
         let cursor = self
             .push_subscriptions()
             .find(doc! { "ownerId": { "$in": user_ids } })
+            .await?;
+        Ok(cursor.try_collect().await?)
+    }
+
+    // ---- Mobile Push Tokens (APNs / FCM) ----
+
+    pub async fn save_mobile_push_token(
+        &self,
+        user_id: &str,
+        platform: MobilePlatform,
+        token: &str,
+        sandbox: bool,
+    ) -> Result<(), AppError> {
+        let platform_bson = to_bson(&platform)
+            .map_err(|e| AppError::internal(format!("Failed to serialize platform: {e}")))?;
+        self.mobile_push_tokens()
+            .update_one(
+                doc! { "token": token },
+                doc! {
+                    "$set": {
+                        "userId": user_id,
+                        "platform": platform_bson,
+                        "token": token,
+                        "sandbox": sandbox,
+                        "updatedAt": Utc::now().to_rfc3339(),
+                    }
+                },
+            )
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_mobile_push_token_for_user(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> Result<(), AppError> {
+        self.mobile_push_tokens()
+            .delete_one(doc! { "userId": user_id, "token": token })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_mobile_push_token_by_value(&self, token: &str) -> Result<(), AppError> {
+        self.mobile_push_tokens()
+            .delete_one(doc! { "token": token })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_mobile_push_tokens_for_users(
+        &self,
+        user_ids: &[String],
+    ) -> Result<Vec<MobilePushTokenDoc>, AppError> {
+        if user_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cursor = self
+            .mobile_push_tokens()
+            .find(doc! { "userId": { "$in": user_ids } })
             .await?;
         Ok(cursor.try_collect().await?)
     }

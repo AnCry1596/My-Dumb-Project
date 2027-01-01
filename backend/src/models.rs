@@ -1,7 +1,49 @@
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use mongodb::bson::oid::ObjectId;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// Generates an 8-character unambiguous uppercase code formatted as `XXXX-XXXX`
+/// (40 bits of OS-CSPRNG entropy) used to authorize WiFi changes on the ESP32 AP portal.
+pub fn generate_wifi_config_code() -> String {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut rng = rand::rngs::OsRng;
+    let mut raw = [0u8; 8];
+    for slot in &mut raw {
+        *slot = ALPHABET[rng.gen_range(0..ALPHABET.len())];
+    }
+    let left = std::str::from_utf8(&raw[..4]).expect("ASCII alphabet");
+    let right = std::str::from_utf8(&raw[4..]).expect("ASCII alphabet");
+    format!("{left}-{right}")
+}
+
+/// Derives the unique per-board SoftAP SSID (`SmartDoor-XXXX`) from `deviceId`,
+/// matching `deriveApSsid()` on the ESP32 firmware.
+pub fn derive_ap_ssid(device_id: &str) -> Option<String> {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = trimmed
+        .strip_prefix("esp32-")
+        .or_else(|| trimmed.strip_prefix("ESP32-"))
+        .unwrap_or(trimmed);
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.is_empty() {
+        return Some("SmartDoor-0000".to_string());
+    }
+    let suffix = if cleaned.len() >= 4 {
+        &cleaned[cleaned.len() - 4..]
+    } else {
+        &cleaned
+    };
+    Some(format!("SmartDoor-{suffix}"))
+}
 
 // ---- Users ----
 
@@ -104,6 +146,8 @@ pub struct DeviceDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_config_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     pub created_at: String,
     pub alarmed: bool,
@@ -155,7 +199,7 @@ impl DeviceDoc {
 }
 
 /// Safe API representation of a device sent to authenticated users.
-/// Never leaks the per-device secret `token`. Only owners see `claimCode` and `sharedWith`.
+/// Never leaks the per-device secret `token`. Only owners see `claimCode`, `wifiConfigCode`, and `sharedWith`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceResponse {
@@ -170,6 +214,10 @@ pub struct DeviceResponse {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_config_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ap_ssid: Option<String>,
     pub created_at: String,
     pub alarmed: bool,
     pub timezone_offset_minutes: i32,
@@ -200,6 +248,11 @@ impl DeviceResponse {
             Some((email, name)) => (Some(email), name),
             None => (None, None),
         };
+        let ap_ssid = if is_owner {
+            derive_ap_ssid(&doc.device_id)
+        } else {
+            None
+        };
         Self {
             id: doc.id.to_hex(),
             device_id: doc.device_id,
@@ -208,6 +261,8 @@ impl DeviceResponse {
             owner_name,
             name: doc.name,
             claim_code: if is_owner { doc.claim_code } else { None },
+            wifi_config_code: if is_owner { doc.wifi_config_code } else { None },
+            ap_ssid,
             created_at: doc.created_at,
             alarmed: doc.alarmed,
             timezone_offset_minutes: doc.timezone_offset_minutes,
@@ -267,6 +322,52 @@ pub struct PushSubscriptionDoc {
     pub keys: PushKeys,
 }
 
+// ---- Mobile Push Tokens (APNs / FCM) & Live User Push Events ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MobilePlatform {
+    Android,
+    Ios,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePushTokenDoc {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    pub user_id: String,
+    pub platform: MobilePlatform,
+    pub token: String,
+    #[serde(default)]
+    pub sandbox: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationKind {
+    Alarm,
+    Security,
+    Offline,
+    Online,
+    Test,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserNotificationPayload {
+    pub id: String,
+    pub kind: NotificationKind,
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub time: String,
+}
+
 // ---- Alarm State Calculation ----
 
 fn parse_hh_mm(s: &str) -> Option<u32> {
@@ -324,6 +425,7 @@ mod tests {
             owner_id: "owner-1".to_string(),
             name: "Front Door".to_string(),
             claim_code: None,
+            wifi_config_code: Some("A7K3-9M2P".to_string()),
             token: Some("secret".to_string()),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             alarmed: true,
@@ -424,6 +526,8 @@ mod tests {
             Some(("owner@example.com".to_string(), None)),
         );
         assert_eq!(owner_view.claim_code.as_deref(), Some("123456"));
+        assert_eq!(owner_view.wifi_config_code.as_deref(), Some("A7K3-9M2P"));
+        assert_eq!(owner_view.ap_ssid.as_deref(), Some("SmartDoor-TEST"));
         assert_eq!(owner_view.shared_with.len(), 2);
 
         let shared_view = DeviceResponse::from_doc(
@@ -434,10 +538,43 @@ mod tests {
             Some(("owner@example.com".to_string(), None)),
         );
         assert_eq!(shared_view.claim_code, None);
+        assert_eq!(shared_view.wifi_config_code, None);
+        assert_eq!(shared_view.ap_ssid, None);
         assert!(shared_view.shared_with.is_empty());
         assert_eq!(shared_view.owner_email.as_deref(), Some("owner@example.com"));
-        // Verify serialized JSON never contains device secret token
+        // Verify serialized JSON never contains device secret token or owner WiFi code
         let serialized = serde_json::to_string(&shared_view).unwrap();
         assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("A7K3-9M2P"));
+        assert!(!serialized.contains("wifiConfigCode"));
+        assert!(!serialized.contains("apSsid"));
+    }
+
+    #[test]
+    fn derive_ap_ssid_matches_esp32_rule() {
+        assert_eq!(derive_ap_ssid(""), None);
+        assert_eq!(
+            derive_ap_ssid("esp32-7a1c3f").as_deref(),
+            Some("SmartDoor-1C3F")
+        );
+        assert_eq!(
+            derive_ap_ssid("esp32-9b2").as_deref(),
+            Some("SmartDoor-9B2")
+        );
+    }
+
+    #[test]
+    fn wifi_config_code_format_is_valid() {
+        let code1 = generate_wifi_config_code();
+        let code2 = generate_wifi_config_code();
+        assert_eq!(code1.len(), 9);
+        assert_eq!(&code1[4..5], "-");
+        assert!(
+            code1
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b))
+        );
+        assert_ne!(code1, code2);
     }
 }

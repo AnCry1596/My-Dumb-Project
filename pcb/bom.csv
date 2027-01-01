@@ -1,0 +1,31 @@
+Comment,Designator,Footprint,Qty,LCSC Part #,Description
+ESP32-DevKit-V1-30P,U1,2x15 Pin Socket 2.54mm,1,C2337,ESP32 DevKit V1 30-Pin Dual 1x15 Female Header Socket (25.4mm row spacing)
+LCD1602_16P,J1,1x16 Header 2.54mm,1,C5116535,1x16 2.54mm Female Header (LCD 1602 4-bit Parallel)
+10k,RV1,3362P THT,1,C118952,10k Trimmer Potentiometer 3362P (LCD1602 Contrast V0)
+100nF,C5,0805,1,C49678,100nF 50V X7R Ceramic Cap (LCD VDD Decoupling)
+100R,R5,0805,1,C17408,100 Ohm 1% 0805 Resistor (LCD Backlight Current Limit)
+10k,R4,0805,1,C17414,10k 1% 0805 Pull-Down (ESP32 GPIO12/MTDI Boot Strapping Safety)
+USB-C_5V_Power,J4,USB-C 6P SMD,1,C2765186,USB-C 6-Pin Power-Only Receptacle (5V Input)
+5.1k,R1,0805,1,C27834,5.1k 1% 0805 USB-C CC1 Pull-Down Resistor
+5.1k,R2,0805,1,C27834,5.1k 1% 0805 USB-C CC2 Pull-Down Resistor
+SS34,"D1,D2",SMA (DO-214AC),2,C8678,Schottky Diode 40V 3A SMA
+5V_DC_IN,J5,TB 2P 5.08mm,1,C8465,2-Pin 5.08mm Screw Terminal Block (External 5V DC Input)
+1A_PTC,F1,1206,1,C369156,1.0A 16V Resettable PTC Polyfuse 1206 (+5V Rail)
+100uF/16V,C1,Radial D6.3mm,1,C1765,100uF 16V Radial Electrolytic Bulk Capacitor (+5V Rail)
+100nF,C2,0805,1,C49678,100nF 50V X7R Ceramic Cap (ESP32 VIN Decoupling)
+10uF,C3,0805,1,C15850,10uF 16V X5R Ceramic Cap (3.3V Rail Bulk)
+100nF,C4,0805,1,C49678,100nF 50V X7R Ceramic Cap (3.3V Rail Decoupling)
+1k,R3,0805,1,C17513,1k 1% 0805 Power LED Current-Limit Resistor
+LED_Green,D3,0805,1,C2297,Green 0805 Power Indicator LED (+3V3)
+ActiveBuzzer_5V,BZ1,D12mm THT,1,C95297,5V Active Buzzer 12mmx9.5mm 7.6mm Pitch
+1N4148W,D4,SOD-123,1,C2099,Fast Switching Diode 100V SOD-123
+1k,R7,0805,1,C17513,1k 1% 0805 Buzzer NPN Base Resistor (GPIO15)
+10k,R8,0805,1,C17414,10k 1% 0805 Buzzer NPN Base Pull-Down (Silent at Boot)
+S8050,Q1,SOT-23,1,C2146,NPN Transistor 40V 500mA SOT-23 (Buzzer Driver)
+220R,R9,0805,1,C17557,220 Ohm 1% 0805 Lock Indicator LED Resistor (GPIO2)
+LED_Red,D5,0805,1,C84256,Red 0805 Lock Actuator Indicator LED
+RELAY_SERVO,J7,1x3 Header 2.54mm,1,C492401,1x3 2.54mm Header (GPIO2 Signal / +5V / GND for Relay or Servo)
+SETUP_BOOT,SW1,Tactile 6x6mm THT,1,C318884,6x6mm Tactile Switch (Hold 3s on Boot for WiFi Setup)
+HALL_A3144,J6,JST-XH 3P,1,C158012,JST-XH 3-Pin 2.50mm Connector (Off-board Hall Sensor A3144)
+10k,R6,0805,1,C17414,10k 1% 0805 External Pull-Up for Hall Sensor A3144 (GPIO4)
+10nF,C6,0805,1,C1710,10nF 50V X7R EMI Filter Cap on Hall Sensor Input

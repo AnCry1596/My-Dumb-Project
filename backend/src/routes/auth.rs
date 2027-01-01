@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::{
     AppState,
-    auth::{AuthUser, build_logout_cookie, build_session_cookie},
+    auth::{AuthUser, build_logout_cookie, build_session_cookie_with_token},
     error::AppError,
     models::PublicUser,
 };
@@ -48,12 +48,12 @@ pub async fn signup(
 
     let user = state.db.create_user(&email, password_hash, body.name).await?;
     let public_user = PublicUser::from(&user);
-    let cookie = build_session_cookie(&state.config, &public_user)?;
+    let (cookie, token) = build_session_cookie_with_token(&state.config, &public_user)?;
 
     Ok((
         StatusCode::CREATED,
         jar.add(cookie),
-        Json(json!({ "ok": true, "user": public_user })),
+        Json(json!({ "ok": true, "user": public_user, "token": token })),
     ))
 }
 
@@ -83,9 +83,12 @@ pub async fn login(
     }
 
     let public_user = PublicUser::from(&user);
-    let cookie = build_session_cookie(&state.config, &public_user)?;
+    let (cookie, token) = build_session_cookie_with_token(&state.config, &public_user)?;
 
-    Ok((jar.add(cookie), Json(json!({ "ok": true, "user": public_user }))))
+    Ok((
+        jar.add(cookie),
+        Json(json!({ "ok": true, "user": public_user, "token": token })),
+    ))
 }
 
 pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {

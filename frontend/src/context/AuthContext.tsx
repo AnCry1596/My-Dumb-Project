@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { api, ApiError, type User } from "../lib/api";
+import { clearOwnedWifiCache } from "../lib/wifiCache";
 
 interface AuthContextValue {
   user: User | null;
@@ -47,6 +48,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     await api.logout().catch(() => undefined);
+    clearOwnedWifiCache();
     setUser(null);
   }, []);
 

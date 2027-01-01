@@ -1,4 +1,20 @@
-use std::env;
+use std::{env, fs};
+
+#[derive(Debug, Clone)]
+pub struct ApnsEnvConfig {
+    pub key_id: String,
+    pub team_id: String,
+    pub bundle_id: String,
+    pub private_key_pem: String,
+    pub sandbox: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FcmEnvConfig {
+    pub project_id: String,
+    pub client_email: String,
+    pub private_key_pem: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -13,6 +29,8 @@ pub struct Config {
     pub vapid_public_key: Option<String>,
     pub vapid_private_key: Option<String>,
     pub vapid_subject: Option<String>,
+    pub apns: Option<ApnsEnvConfig>,
+    pub fcm: Option<FcmEnvConfig>,
     pub offline_grace_secs: u64,
     pub ws_ping_interval_secs: u64,
     pub ws_pong_timeout_secs: u64,
@@ -51,11 +69,13 @@ impl Config {
         let vapid_private_key = non_empty_env("VAPID_PRIVATE_KEY");
         let vapid_subject = non_empty_env("VAPID_SUBJECT");
 
+        let apns = load_apns_env();
+        let fcm = load_fcm_env();
+
         let offline_grace_secs = env::var("OFFLINE_GRACE_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .or_else(|| {
-                // Backward compatibility with ONLINE_THRESHOLD_MS
                 env::var("ONLINE_THRESHOLD_MS")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
@@ -85,6 +105,8 @@ impl Config {
             vapid_public_key,
             vapid_private_key,
             vapid_subject,
+            apns,
+            fcm,
             offline_grace_secs,
             ws_ping_interval_secs,
             ws_pong_timeout_secs,
@@ -96,6 +118,53 @@ impl Config {
             .as_deref()
             .is_some_and(|origin| origin.starts_with("https://"))
     }
+}
+
+fn load_apns_env() -> Option<ApnsEnvConfig> {
+    let key_id = non_empty_env("APNS_KEY_ID")?;
+    let team_id = non_empty_env("APNS_TEAM_ID")?;
+    let bundle_id = non_empty_env("APNS_BUNDLE_ID")?;
+    let private_key_pem = non_empty_env("APNS_PRIVATE_KEY_PATH")
+        .and_then(|path| fs::read_to_string(&path).ok())
+        .or_else(|| non_empty_env("APNS_PRIVATE_KEY").map(|k| k.replace("\\n", "\n")))?;
+    let sandbox = env::var("APNS_SANDBOX")
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    Some(ApnsEnvConfig {
+        key_id,
+        team_id,
+        bundle_id,
+        private_key_pem,
+        sandbox,
+    })
+}
+
+fn load_fcm_env() -> Option<FcmEnvConfig> {
+    if let Some(path) = non_empty_env("FCM_SERVICE_ACCOUNT_PATH")
+        && let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let (Some(project_id), Some(client_email), Some(private_key)) = (
+            val.get("project_id").and_then(|v| v.as_str()),
+            val.get("client_email").and_then(|v| v.as_str()),
+            val.get("private_key").and_then(|v| v.as_str()),
+        )
+    {
+        return Some(FcmEnvConfig {
+            project_id: project_id.to_string(),
+            client_email: client_email.to_string(),
+            private_key_pem: private_key.to_string(),
+        });
+    }
+
+    let project_id = non_empty_env("FCM_PROJECT_ID")?;
+    let client_email = non_empty_env("FCM_CLIENT_EMAIL")?;
+    let private_key_pem = non_empty_env("FCM_PRIVATE_KEY")?.replace("\\n", "\n");
+    Some(FcmEnvConfig {
+        project_id,
+        client_email,
+        private_key_pem,
+    })
 }
 
 fn non_empty_env(key: &str) -> Option<String> {

@@ -9,6 +9,9 @@ const EVENT_LABEL: Record<string, string> = {
   LOCK_CLOSE: "Lock locked (remote)",
   SYSTEM_ON: "System alarmed",
   SYSTEM_OFF: "System disalarmed",
+  WIFI_CHANGED: "WiFi network changed",
+  WIFI_AUTH_FAILED: "Failed WiFi verification code attempts",
+  FACTORY_RESET: "Physical factory reset (BOOT button)",
 };
 
 const PAGE_SIZE = 25;

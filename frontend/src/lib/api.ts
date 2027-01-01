@@ -29,6 +29,8 @@ export interface Device {
   ownerName?: string;
   name: string;
   claimCode?: string;
+  wifiConfigCode?: string;
+  apSsid?: string;
   createdAt: string;
   alarmed: boolean;
   timezoneOffsetMinutes: number;
@@ -134,6 +136,10 @@ export const api = {
     }),
   deleteDevice: (id: string) =>
     request<{ ok: boolean }>(`/api/devices/${id}`, { method: "DELETE" }),
+  rotateWifiCode: (id: string) =>
+    request<{ ok: boolean; wifiConfigCode: string }>(`/api/devices/${id}/wifi-code/rotate`, {
+      method: "POST",
+    }),
 
   // Sharing
   addShare: (deviceId: string, email: string, role: ShareRole) =>

@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import DeviceCard from "../components/DeviceCard";
+import WifiQrCode from "../components/WifiQrCode";
 import { api, ApiError, type Device } from "../lib/api";
+import {
+  loadOwnedWifiCache,
+  saveOwnedWifiCache,
+  type CachedWifiCode,
+} from "../lib/wifiCache";
 
 export default function DevicesPage() {
   const [devices, setDevices] = useState<Device[] | null>(null);
+  const [cachedWifi, setCachedWifi] = useState<CachedWifiCode[]>(() => loadOwnedWifiCache());
+  const [revealedOfflineIds, setRevealedOfflineIds] = useState<Set<string>>(new Set());
+  const [qrOfflineId, setQrOfflineId] = useState<string | null>(null);
+  const [copiedOfflineId, setCopiedOfflineId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [pendingCode, setPendingCode] = useState<string | null>(null);
@@ -15,6 +25,7 @@ export default function DevicesPage() {
     try {
       const data = await api.listDevices();
       setDevices(data);
+      setCachedWifi(saveOwnedWifiCache(data));
       setError(null);
     } catch (e) {
       setError((e as Error).message);
@@ -101,13 +112,94 @@ export default function DevicesPage() {
           <div className="mb-6 rounded-lg border border-blue-300 bg-blue-50 px-4 py-3 text-sm dark:border-blue-900 dark:bg-blue-950">
             Pairing code: <span className="font-mono text-lg font-bold">{pendingCode}</span>
             <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-              Connect to the device&apos;s &quot;SmartDoor-Setup&quot; WiFi network, open the setup
-              page, enter your home WiFi and this code.
+              Connect to the device&apos;s &quot;SmartDoor-XXXX&quot; WiFi network (shown on its
+              LCD), open the setup page, enter your home WiFi and this code. Once paired, the AP
+              locks with WPA2 and its verification code + QR appear on this device&apos;s card.
             </p>
           </div>
         )}
 
         {error && <p className="text-sm text-red-600 dark:text-red-400 mb-4">{error}</p>}
+
+        {error && cachedWifi.length > 0 && (
+          <section className="mb-6 rounded-lg border border-amber-300 bg-amber-50 p-4 text-xs dark:border-amber-900 dark:bg-amber-950/60">
+            <h2 className="font-semibold text-amber-900 dark:text-amber-200 mb-1">
+              Offline WiFi Recovery Codes (cached locally)
+            </h2>
+            <p className="text-amber-800 dark:text-amber-300/90 mb-3">
+              Server unreachable — use these cached WPA2 passwords &amp; portal codes to reconnect
+              your ESP32 boards via their SmartDoor APs.
+            </p>
+            <ul className="flex flex-col gap-2">
+              {cachedWifi.map((entry) => {
+                const revealed = revealedOfflineIds.has(entry.id);
+                return (
+                  <li
+                    key={entry.id}
+                    className="flex flex-col gap-1.5 rounded border border-amber-200 bg-white px-3 py-2 dark:border-amber-900 dark:bg-zinc-900"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-black dark:text-zinc-100">
+                          {entry.name}
+                        </span>
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          AP: <code className="font-mono">{entry.apSsid}</code>
+                        </span>
+                        <code className="rounded border border-zinc-200 bg-zinc-50 px-2 py-0.5 font-mono font-bold dark:border-zinc-700 dark:bg-zinc-950">
+                          {revealed ? entry.wifiConfigCode : "••••-••••"}
+                        </code>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedOfflineIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(entry.id)) next.delete(entry.id);
+                              else next.add(entry.id);
+                              return next;
+                            })
+                          }
+                          className="underline cursor-pointer"
+                        >
+                          {revealed ? "Hide" : "Show"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(entry.wifiConfigCode)
+                              .then(() => {
+                                setCopiedOfflineId(entry.id);
+                                window.setTimeout(() => setCopiedOfflineId(null), 2000);
+                              })
+                              .catch(() => undefined);
+                          }}
+                          className="underline cursor-pointer"
+                        >
+                          {copiedOfflineId === entry.id ? "Copied" : "Copy"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQrOfflineId((curr) => (curr === entry.id ? null : entry.id))
+                          }
+                          className="underline cursor-pointer"
+                        >
+                          {qrOfflineId === entry.id ? "Hide QR" : "QR"}
+                        </button>
+                      </div>
+                    </div>
+                    {qrOfflineId === entry.id && (
+                      <WifiQrCode apSsid={entry.apSsid} password={entry.wifiConfigCode} />
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
         {devices === null && !error && <p className="text-sm text-zinc-500">Loading...</p>}
         {devices !== null && devices.length === 0 && (
           <p className="text-sm text-zinc-500">No devices yet.</p>

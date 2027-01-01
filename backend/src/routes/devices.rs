@@ -8,12 +8,16 @@ use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::json;
+use std::time::Duration;
 
 use crate::{
     AppState,
     auth::AuthUser,
     error::AppError,
-    models::{DeviceAccessRole, DeviceResponse, ScheduleRule, ShareRole, SharedUser},
+    models::{
+        DeviceAccessRole, DeviceResponse, ScheduleRule, ShareRole, SharedUser,
+        generate_wifi_config_code,
+    },
 };
 
 #[derive(Debug, Deserialize)]
@@ -127,8 +131,6 @@ pub async fn patch_device(
         return Err(AppError::not_found("device not found"));
     };
 
-    let mut should_push_state = false;
-
     if let Some(ref name) = body.name {
         if !role.is_owner() {
             return Err(AppError::forbidden("Only the device owner can rename this device"));
@@ -145,7 +147,6 @@ pub async fn patch_device(
             ));
         }
         state.db.set_device_alarmed(device.id, alarmed).await?;
-        should_push_state = true;
     } else if body.clear_override == Some(true) {
         if !role.can_control_alarm() {
             return Err(AppError::forbidden(
@@ -153,7 +154,6 @@ pub async fn patch_device(
             ));
         }
         state.db.clear_device_override(device.id).await?;
-        should_push_state = true;
     } else if let (Some(override_alarmed), Some(override_until)) =
         (body.override_alarmed, &body.override_until)
     {
@@ -168,7 +168,6 @@ pub async fn patch_device(
             .db
             .set_device_override(device.id, override_alarmed, override_until)
             .await?;
-        should_push_state = true;
     } else if let Some(ref rules) = body.schedule_rules {
         if !role.is_owner() {
             return Err(AppError::forbidden(
@@ -183,14 +182,11 @@ pub async fn patch_device(
             return Err(AppError::bad_request("invalid timezoneOffsetMinutes"));
         }
         state.db.set_device_schedule(device.id, rules, tz).await?;
-        should_push_state = true;
     } else {
         return Err(AppError::bad_request("no recognized fields in request body"));
     }
 
-    if should_push_state
-        && let Ok(Some(updated)) = state.db.get_device_by_object_id(&id).await
-    {
+    if let Ok(Some(updated)) = state.db.get_device_by_object_id(&id).await {
         state.hub.push_state_if_connected(&updated).await;
     }
 
@@ -219,6 +215,50 @@ pub async fn delete_device(
     }
 
     Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn rotate_wifi_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let Some(device) = state.db.get_device_by_object_id(&id).await? else {
+        return Err(AppError::not_found("device not found"));
+    };
+    let Some(role) = device.role_for_user(&user.id) else {
+        return Err(AppError::not_found("device not found"));
+    };
+    if !role.is_owner() {
+        return Err(AppError::forbidden(
+            "Only the device owner can rotate the WiFi verification code",
+        ));
+    }
+    if device.device_id.is_empty() {
+        return Err(AppError::bad_request(
+            "Device must finish pairing before rotating its WiFi verification code",
+        ));
+    }
+
+    let new_code = generate_wifi_config_code();
+    state
+        .hub
+        .push_wifi_code_and_wait(&device.device_id, &new_code, Duration::from_secs(5))
+        .await
+        .map_err(|reason| {
+            AppError::conflict(format!(
+                "Cannot rotate WiFi code: {reason}. Device must be online so both sides stay in sync."
+            ))
+        })?;
+
+    state
+        .db
+        .set_device_wifi_config_code(device.id, &new_code)
+        .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "wifiConfigCode": new_code,
+    })))
 }
 
 // ---- Device Sharing Endpoints ----

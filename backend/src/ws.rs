@@ -17,14 +17,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{RwLock, mpsc},
+    sync::{RwLock, mpsc, oneshot},
     task::JoinHandle,
 };
 
 use crate::{
     AppState,
     db::Db,
-    models::{DeviceDoc, compute_alarmed_state},
+    models::{DeviceDoc, NotificationKind, compute_alarmed_state},
     push::PushService,
 };
 
@@ -50,6 +50,10 @@ pub enum ClientWsMessage {
         #[serde(default)]
         time: Option<String>,
     },
+    WifiCodeAck {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     Ping,
 }
 
@@ -59,6 +63,8 @@ pub enum ServerWsMessage {
     Claimed {
         name: String,
         alarmed: bool,
+        #[serde(rename = "wifiConfigCode")]
+        wifi_config_code: String,
         #[serde(rename = "serverTime")]
         server_time: String,
     },
@@ -67,8 +73,18 @@ pub enum ServerWsMessage {
     },
     State {
         alarmed: bool,
+        #[serde(rename = "deviceName", skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        #[serde(rename = "wifiConfigCode", skip_serializing_if = "Option::is_none")]
+        wifi_config_code: Option<String>,
         #[serde(rename = "serverTime")]
         server_time: String,
+    },
+    SetWifiCode {
+        #[serde(rename = "wifiConfigCode")]
+        wifi_config_code: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
     },
     Ack {
         event: String,
@@ -101,11 +117,13 @@ struct ConnectedDevice {
 struct HubInner {
     connected: HashMap<String, ConnectedDevice>,
     offline_timers: HashMap<String, JoinHandle<()>>,
+    pending_wifi_code_acks: HashMap<String, (String, oneshot::Sender<()>)>,
 }
 
 #[derive(Clone, Default)]
 pub struct DeviceHub {
     next_conn_id: Arc<AtomicU64>,
+    next_req_id: Arc<AtomicU64>,
     inner: Arc<RwLock<HubInner>>,
 }
 
@@ -165,9 +183,12 @@ impl DeviceHub {
         if let Some(handle) = guard.offline_timers.remove(device_id) {
             handle.abort();
         }
+        guard
+            .pending_wifi_code_acks
+            .retain(|_, (dev_id, _)| dev_id != device_id);
     }
 
-    /// Immediately pushes the resolved alarmed state to the ESP32 if it is connected.
+    /// Immediately pushes the resolved alarmed state (plus metadata/WiFi code) to the ESP32 if connected.
     pub async fn push_state_if_connected(&self, device: &DeviceDoc) {
         if device.device_id.is_empty() {
             return;
@@ -178,10 +199,76 @@ impl DeviceHub {
             conn.last_pushed_alarmed = alarmed;
             let msg = ServerWsMessage::State {
                 alarmed,
+                device_name: Some(device.name.clone()),
+                wifi_config_code: device.wifi_config_code.clone(),
                 server_time: Utc::now().to_rfc3339(),
             };
             let _ = conn.tx.send(to_text_message(&msg));
         }
+    }
+
+    /// Pushes a new WiFi verification code to a live ESP32 and waits for its NVS persistence ack.
+    /// Guarantees server DB and ESP32 flash never diverge on code rotation.
+    pub async fn push_wifi_code_and_wait(
+        &self,
+        device_id: &str,
+        new_code: &str,
+        timeout: Duration,
+    ) -> Result<(), &'static str> {
+        if device_id.is_empty() {
+            return Err("device is not paired");
+        }
+        let request_id = format!(
+            "wc-{}",
+            self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        let (ack_tx, ack_rx) = oneshot::channel();
+
+        {
+            let mut guard = self.inner.write().await;
+            let Some(conn) = guard.connected.get(device_id) else {
+                return Err("device is offline");
+            };
+            let msg = ServerWsMessage::SetWifiCode {
+                wifi_config_code: new_code.to_string(),
+                request_id: request_id.clone(),
+            };
+            if conn.tx.send(to_text_message(&msg)).is_err() {
+                return Err("device connection closed");
+            }
+            guard
+                .pending_wifi_code_acks
+                .insert(request_id.clone(), (device_id.to_string(), ack_tx));
+        }
+
+        match tokio::time::timeout(timeout, ack_rx).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("device disconnected before confirming code update"),
+            Err(_) => {
+                let mut guard = self.inner.write().await;
+                guard.pending_wifi_code_acks.remove(&request_id);
+                Err("device did not confirm code update in time (check firmware version)")
+            }
+        }
+    }
+
+    pub async fn ack_wifi_code(&self, device_id: &str, request_id: &str) -> bool {
+        if device_id.is_empty() || request_id.is_empty() {
+            return false;
+        }
+        let mut guard = self.inner.write().await;
+        let matches = guard
+            .pending_wifi_code_acks
+            .get(request_id)
+            .is_some_and(|(expected_id, _)| expected_id == device_id);
+        if !matches {
+            return false;
+        }
+        if let Some((_, tx)) = guard.pending_wifi_code_acks.remove(request_id) {
+            let _ = tx.send(());
+            return true;
+        }
+        false
     }
 
     pub async fn unregister_and_schedule_offline(
@@ -201,6 +288,9 @@ impl DeviceHub {
             return;
         }
         guard.connected.remove(&device_id);
+        guard
+            .pending_wifi_code_acks
+            .retain(|_, (dev_id, _)| dev_id != &device_id);
 
         if let Some(prev) = guard.offline_timers.remove(&device_id) {
             prev.abort();
@@ -223,6 +313,7 @@ impl DeviceHub {
                     push.notify_device_users(
                         &db,
                         &device,
+                        NotificationKind::Offline,
                         &format!("{} offline", device.name),
                         "Device stopped responding — check its power and WiFi.",
                     )
@@ -315,6 +406,7 @@ impl DeviceHub {
                             push.notify_device_users(
                                 &db,
                                 &device,
+                                NotificationKind::Offline,
                                 &format!("{} offline", device.name),
                                 "Device stopped responding — check its power and WiFi.",
                             )
@@ -442,9 +534,14 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
                                             name = %device.name,
                                             "ESP32 claimed and connected via WebSocket"
                                         );
+                                        let wifi_config_code = device
+                                            .wifi_config_code
+                                            .clone()
+                                            .unwrap_or_default();
                                         let _ = out_tx.send(to_text_message(&ServerWsMessage::Claimed {
                                             name: device.name,
                                             alarmed,
+                                            wifi_config_code,
                                             server_time: Utc::now().to_rfc3339(),
                                         }));
                                     }
@@ -467,9 +564,25 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
                                 let token = token.trim().to_string();
 
                                 match state.db.verify_device_token(&device_id, &token).await {
-                                    Ok(Some(device)) => {
+                                    Ok(Some(mut device)) => {
                                         let was_notified_offline = device.offline_notified_at.is_some();
                                         let prev_last_seen = device.last_seen_at.clone();
+
+                                        let wifi_config_code = match state
+                                            .db
+                                            .ensure_wifi_config_code(&mut device)
+                                            .await
+                                        {
+                                            Ok(code) => Some(code),
+                                            Err(err) => {
+                                                tracing::error!(
+                                                    device_id = %device_id,
+                                                    error = %err,
+                                                    "Failed to ensure WiFi verification code"
+                                                );
+                                                device.wifi_config_code.clone()
+                                            }
+                                        };
 
                                         let _ = state.db.mark_device_seen(&device_id).await;
 
@@ -490,6 +603,8 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
 
                                         let _ = out_tx.send(to_text_message(&ServerWsMessage::State {
                                             alarmed,
+                                            device_name: Some(device.name.clone()),
+                                            wifi_config_code,
                                             server_time: Utc::now().to_rfc3339(),
                                         }));
 
@@ -499,7 +614,14 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
                                             let push = state.push.clone();
                                             let title = format!("{} back online", device.name);
                                             tokio::spawn(async move {
-                                                push.notify_device_users(&db, &device, &title, &body).await;
+                                                push.notify_device_users(
+                                                    &db,
+                                                    &device,
+                                                    NotificationKind::Online,
+                                                    &title,
+                                                    &body,
+                                                )
+                                                .await;
                                             });
                                         }
                                     }
@@ -555,9 +677,14 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
                                 };
 
                                 // The server's schedule/override state is the authority on whether
-                                // a DOOR_OPEN event is alarm-worthy.
+                                // a DOOR_OPEN event is alarm-worthy; tamper/auth failures are always flagged.
                                 let currently_alarmed = compute_alarmed_state(&device, Utc::now());
-                                let alarm = event == "DOOR_OPEN" && currently_alarmed;
+                                let is_door_alarm = event == "DOOR_OPEN" && currently_alarmed;
+                                let is_security_alarm = matches!(
+                                    event.as_str(),
+                                    "WIFI_AUTH_FAILED" | "FACTORY_RESET"
+                                );
+                                let alarm = is_door_alarm || is_security_alarm;
 
                                 let clean_time = time
                                     .map(|t| t.trim().to_string())
@@ -578,7 +705,7 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
                                     alarm,
                                 }));
 
-                                if alarm {
+                                if is_door_alarm {
                                     let db = state.db.clone();
                                     let push = state.push.clone();
                                     let title = format!("Alarm: {}", device.name);
@@ -586,12 +713,75 @@ async fn handle_device_socket(socket: WebSocket, state: AppState) {
                                         push.notify_device_users(
                                             &db,
                                             &device,
+                                            NotificationKind::Alarm,
                                             &title,
                                             "Door opened while system is alarmed!",
                                         )
                                         .await;
                                     });
+                                } else if event == "WIFI_AUTH_FAILED" {
+                                    let db = state.db.clone();
+                                    let push = state.push.clone();
+                                    let title = format!("Security alert: {}", device.name);
+                                    tokio::spawn(async move {
+                                        push.notify_device_owner(
+                                            &db,
+                                            &device,
+                                            NotificationKind::Security,
+                                            &title,
+                                            "Repeated invalid WiFi verification code attempts on device AP.",
+                                        )
+                                        .await;
+                                    });
+                                } else if event == "FACTORY_RESET" {
+                                    let db = state.db.clone();
+                                    let push = state.push.clone();
+                                    let title = format!("Security alert: {}", device.name);
+                                    tokio::spawn(async move {
+                                        push.notify_device_owner(
+                                            &db,
+                                            &device,
+                                            NotificationKind::Security,
+                                            &title,
+                                            "Physical BOOT factory reset was triggered on this device.",
+                                        )
+                                        .await;
+                                    });
+                                } else if event == "WIFI_CHANGED" {
+                                    let db = state.db.clone();
+                                    let push = state.push.clone();
+                                    let title = format!("WiFi updated: {}", device.name);
+                                    tokio::spawn(async move {
+                                        push.notify_device_owner(
+                                            &db,
+                                            &device,
+                                            NotificationKind::Security,
+                                            &title,
+                                            "Device connected to a new WiFi network via verified AP portal.",
+                                        )
+                                        .await;
+                                    });
                                 }
+                            }
+
+                            ClientWsMessage::WifiCodeAck { request_id } => {
+                                let Some((ref device_id, _)) = authed else {
+                                    let _ = out_tx.send(to_text_message(&ServerWsMessage::Error {
+                                        code: "unauthorized".to_string(),
+                                        error: "authenticate before acknowledging commands".to_string(),
+                                    }));
+                                    break;
+                                };
+                                let acked = state
+                                    .hub
+                                    .ack_wifi_code(device_id, request_id.trim())
+                                    .await;
+                                tracing::info!(
+                                    device_id = %device_id,
+                                    request_id = %request_id,
+                                    acked,
+                                    "Received ESP32 WiFi verification code ack"
+                                );
                             }
 
                             ClientWsMessage::Ping => {
@@ -663,6 +853,12 @@ mod tests {
         .unwrap();
         assert!(matches!(ev, ClientWsMessage::Event { .. }));
 
+        let ack: ClientWsMessage = serde_json::from_str(
+            r#"{"type":"wifi_code_ack","requestId":"wc-1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(ack, ClientWsMessage::WifiCodeAck { .. }));
+
         let ping: ClientWsMessage = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
         assert!(matches!(ping, ClientWsMessage::Ping));
     }
@@ -688,6 +884,7 @@ mod tests {
             owner_id: "owner-1".to_string(),
             name: "Front Door".to_string(),
             claim_code: None,
+            wifi_config_code: Some("K7M4-9P2X".to_string()),
             token: None,
             created_at: Utc::now().to_rfc3339(),
             alarmed: false,
@@ -706,8 +903,47 @@ mod tests {
         };
         assert!(txt.contains(r#""type":"state""#));
         assert!(txt.contains(r#""alarmed":false"#));
+        assert!(txt.contains(r#""wifiConfigCode":"K7M4-9P2X""#));
 
         hub.disconnect_device("esp32-1").await;
         assert!(!hub.is_connected("esp32-1").await);
+    }
+
+    #[tokio::test]
+    async fn hub_rotates_wifi_code_with_ack_and_rejects_wrong_device() {
+        let hub = DeviceHub::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.register("esp32-1".to_string(), true, tx).await;
+
+        let hub_clone = hub.clone();
+        let rotate_task = tokio::spawn(async move {
+            hub_clone
+                .push_wifi_code_and_wait("esp32-1", "ABCD-EFGH", Duration::from_secs(2))
+                .await
+        });
+
+        let msg = rx.recv().await.expect("expected set_wifi_code frame");
+        let Message::Text(txt) = msg else {
+            panic!("expected text frame");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(parsed["type"], "set_wifi_code");
+        assert_eq!(parsed["wifiConfigCode"], "ABCD-EFGH");
+        let req_id = parsed["requestId"].as_str().unwrap().to_string();
+
+        // A different device cannot spoof an ack for esp32-1
+        assert!(!hub.ack_wifi_code("esp32-other", &req_id).await);
+        // Correct device ack resolves rotation cleanly
+        assert!(hub.ack_wifi_code("esp32-1", &req_id).await);
+
+        let res = rotate_task.await.unwrap();
+        assert!(res.is_ok());
+
+        // Offline device rejects rotation immediately
+        assert!(
+            hub.push_wifi_code_and_wait("esp32-offline", "WXYZ-2345", Duration::from_millis(50))
+                .await
+                .is_err()
+        );
     }
 }

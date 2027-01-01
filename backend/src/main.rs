@@ -5,6 +5,7 @@ mod error;
 mod models;
 mod push;
 mod routes;
+mod user_ws;
 mod ws;
 
 use axum::{
@@ -20,7 +21,7 @@ use tower_http::{
 };
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-use crate::{config::Config, db::Db, push::PushService, ws::DeviceHub};
+use crate::{config::Config, db::Db, push::PushService, user_ws::UserPushHub, ws::DeviceHub};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,6 +29,7 @@ pub struct AppState {
     pub db: Db,
     pub push: PushService,
     pub hub: DeviceHub,
+    pub user_hub: UserPushHub,
 }
 
 #[tokio::main]
@@ -61,7 +63,8 @@ async fn main() {
         }
     };
 
-    let push = PushService::from_config(&config);
+    let user_hub = UserPushHub::new();
+    let push = PushService::from_config(&config, user_hub.clone());
     let hub = DeviceHub::new();
     hub.spawn_background_tasks(db.clone(), push.clone(), config.offline_grace_secs);
 
@@ -70,6 +73,7 @@ async fn main() {
         db,
         push,
         hub,
+        user_hub,
     };
 
     let mut app = Router::new()
@@ -91,6 +95,10 @@ async fn main() {
             "/api/devices/{id}",
             patch(routes::devices::patch_device).delete(routes::devices::delete_device),
         )
+        .route(
+            "/api/devices/{id}/wifi-code/rotate",
+            post(routes::devices::rotate_wifi_code),
+        )
         .route("/api/devices/{id}/shares", post(routes::devices::add_share))
         .route(
             "/api/devices/{id}/shares/{user_id}",
@@ -102,13 +110,19 @@ async fn main() {
         )
         // Logs
         .route("/api/logs", get(routes::logs::list_logs))
-        // Push subscriptions
+        // Push subscriptions (Web Push + Mobile APNs/FCM + test trigger)
         .route(
             "/api/push/subscribe",
             post(routes::push::subscribe).delete(routes::push::unsubscribe),
         )
-        // ESP32 WebSocket endpoint
+        .route(
+            "/api/push/mobile",
+            post(routes::push::register_mobile_token).delete(routes::push::unregister_mobile_token),
+        )
+        .route("/api/push/test", post(routes::push::send_test_push))
+        // WebSocket endpoints (ESP32 devices + authenticated mobile/web alert streams)
         .route("/ws/device", get(ws::device_ws_handler))
+        .route("/ws/user", get(user_ws::user_ws_handler))
         .with_state(state);
 
     // Optional built Vite frontend static serving (single-binary deploy behind Caddy)

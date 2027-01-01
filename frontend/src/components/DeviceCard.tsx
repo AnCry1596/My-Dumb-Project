@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { api, ApiError, type Device, type ScheduleRule, type ShareRole } from "../lib/api";
+import { deriveApSsid } from "../lib/wifiCache";
+import WifiQrCode from "./WifiQrCode";
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -31,6 +33,14 @@ export default function DeviceCard({
   const [shareRole, setShareRole] = useState<ShareRole>("viewer");
   const [shareBusy, setShareBusy] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
+
+  // WiFi verification code state (owner-only)
+  const [revealWifiCode, setRevealWifiCode] = useState(false);
+  const [showWifiQr, setShowWifiQr] = useState(false);
+  const [copiedWifiCode, setCopiedWifiCode] = useState(false);
+  const [rotatingWifiCode, setRotatingWifiCode] = useState(false);
+  const [wifiCodeError, setWifiCodeError] = useState<string | null>(null);
+  const resolvedApSsid = device.apSsid || (device.deviceId ? deriveApSsid(device.deviceId) : "");
 
   const hasOverride =
     Boolean(device.tempOverrideUntil) && new Date(device.tempOverrideUntil!) > new Date();
@@ -144,6 +154,38 @@ export default function DeviceCard({
       setShareError(err instanceof ApiError ? err.message : "Failed to revoke access");
     } finally {
       setShareBusy(false);
+    }
+  }
+
+  async function handleCopyWifiCode() {
+    if (!device.wifiConfigCode) return;
+    try {
+      await navigator.clipboard.writeText(device.wifiConfigCode);
+      setCopiedWifiCode(true);
+      window.setTimeout(() => setCopiedWifiCode(false), 2000);
+    } catch {
+      setWifiCodeError("Clipboard unavailable — reveal and copy manually.");
+    }
+  }
+
+  async function handleRotateWifiCode() {
+    if (
+      !confirm(
+        `Generate a new WiFi verification code for "${device.name}"? The ESP32 will update immediately and the previous code will stop working.`
+      )
+    ) {
+      return;
+    }
+    setRotatingWifiCode(true);
+    setWifiCodeError(null);
+    try {
+      await api.rotateWifiCode(id);
+      setRevealWifiCode(true);
+      onChanged();
+    } catch (err) {
+      setWifiCodeError(err instanceof ApiError ? err.message : "Failed to rotate WiFi code");
+    } finally {
+      setRotatingWifiCode(false);
     }
   }
 
@@ -344,6 +386,82 @@ export default function DeviceCard({
             </div>
           )}
         </>
+      )}
+
+      {/* Owner-only WiFi Verification Code & WPA2 AP QR */}
+      {isOwner && device.deviceId && (
+        <div className="flex flex-col gap-1.5 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                WiFi code:
+              </span>
+              {device.wifiConfigCode ? (
+                <code className="rounded bg-white px-2 py-0.5 font-mono text-xs font-bold tracking-wider text-black border border-zinc-200 dark:bg-zinc-900 dark:text-zinc-100 dark:border-zinc-700">
+                  {revealWifiCode ? device.wifiConfigCode : "••••-••••"}
+                </code>
+              ) : (
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  Pending sync (reconnect device with updated firmware)
+                </span>
+              )}
+              {resolvedApSsid && (
+                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  AP: <code className="font-mono text-zinc-700 dark:text-zinc-300">{resolvedApSsid}</code>
+                </span>
+              )}
+            </div>
+
+            {device.wifiConfigCode && (
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setRevealWifiCode((v) => !v)}
+                  className="underline text-zinc-600 hover:text-black dark:text-zinc-400 dark:hover:text-zinc-100 cursor-pointer"
+                >
+                  {revealWifiCode ? "Hide" : "Show"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyWifiCode}
+                  className="underline text-zinc-600 hover:text-black dark:text-zinc-400 dark:hover:text-zinc-100 cursor-pointer"
+                >
+                  {copiedWifiCode ? "Copied" : "Copy"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowWifiQr((v) => !v)}
+                  className="underline text-zinc-600 hover:text-black dark:text-zinc-400 dark:hover:text-zinc-100 cursor-pointer"
+                >
+                  {showWifiQr ? "Hide QR" : "QR"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRotateWifiCode}
+                  disabled={!device.online || rotatingWifiCode}
+                  title={
+                    device.online
+                      ? "Generate a new WiFi verification code and sync it to this ESP32"
+                      : "Device must be online to rotate its WiFi verification code"
+                  }
+                  className="underline text-zinc-600 hover:text-black disabled:opacity-40 disabled:cursor-not-allowed dark:text-zinc-400 dark:hover:text-zinc-100 cursor-pointer"
+                >
+                  {rotatingWifiCode ? "Rotating..." : "Rotate"}
+                </button>
+              </div>
+            )}
+          </div>
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            WPA2 password &amp; portal code for &quot;{resolvedApSsid}&quot; (cached offline in this
+            browser when your old WiFi dies).
+          </p>
+          {showWifiQr && device.wifiConfigCode && resolvedApSsid && (
+            <WifiQrCode apSsid={resolvedApSsid} password={device.wifiConfigCode} />
+          )}
+          {wifiCodeError && (
+            <p className="text-[11px] text-red-600 dark:text-red-400">{wifiCodeError}</p>
+          )}
+        </div>
       )}
 
       {/* Footer toggles: Weekly Schedule + Sharing Access */}

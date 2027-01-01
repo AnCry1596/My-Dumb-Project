@@ -1,0 +1,27 @@
+{
+  "pcb_file": "C:\\Users\\Annnekkk\\Downloads\\My-Dumb-Project\\pcb\\smartdoor.kicad_pcb",
+  "sch_file": "C:\\Users\\Annnekkk\\Downloads\\My-Dumb-Project\\pcb\\smartdoor.kicad_sch",
+  "board_mm": [
+    90.0,
+    70.0
+  ],
+  "footprints_total": 35,
+  "bom_parts_pcb": 31,
+  "bom_parts_sch": 31,
+  "parity_missing_in_pcb": [],
+  "parity_missing_in_sch": [],
+  "nets_checked": 24,
+  "unrouted_nets": {},
+  "shorts_count": 0,
+  "shorts": [],
+  "clearance_violations_count": 0,
+  "clearance_violations": [],
+  "min_copper_clearance_mm": 0.2,
+  "min_clearance_pair": "F.Cu: J4.B1(GND) <-> seg#7(VBUS_IN)",
+  "edge_violations_count": 0,
+  "edge_violations": [],
+  "rf_keepout_violations": [],
+  "courtyard_overlaps_count": 0,
+  "courtyard_overlaps": [],
+  "drc_passed": true
+}

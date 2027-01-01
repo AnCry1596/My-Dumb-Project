@@ -1,0 +1,6 @@
+version: 1
+bundleID: com.annnekkk.smartdoor
+product: SmartDoor
+infoPath: Resources/Info.plist
+# Uncomment below if signing with a paid Apple Developer Program account for background APNs push:
+# entitlementsPath: Resources/SmartDoor-APNs.entitlements

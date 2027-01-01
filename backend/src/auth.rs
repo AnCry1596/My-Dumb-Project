@@ -1,5 +1,5 @@
 use axum::extract::FromRequestParts;
-use axum::http::request::Parts;
+use axum::http::{HeaderMap, header, request::Parts};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -68,15 +68,28 @@ pub fn verify_session_token(secret: &str, token: &str) -> Result<SessionClaims, 
     .map_err(|_| AppError::unauthorized("unauthorized"))
 }
 
-pub fn build_session_cookie(config: &Config, user: &PublicUser) -> Result<Cookie<'static>, AppError> {
+pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+pub fn build_session_cookie_with_token(
+    config: &Config,
+    user: &PublicUser,
+) -> Result<(Cookie<'static>, String), AppError> {
     let token = create_session_token(&config.auth_secret, user)?;
-    let mut cookie = Cookie::new(SESSION_COOKIE_NAME, token);
+    let mut cookie = Cookie::new(SESSION_COOKIE_NAME, token.clone());
     cookie.set_http_only(true);
     cookie.set_same_site(SameSite::Lax);
     cookie.set_path("/");
     cookie.set_max_age(time::Duration::days(SESSION_DAYS));
     cookie.set_secure(config.secure_cookies());
-    Ok(cookie)
+    Ok((cookie, token))
 }
 
 pub fn build_logout_cookie(config: &Config) -> Cookie<'static> {
@@ -96,13 +109,19 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let jar = CookieJar::from_request_parts(parts, state)
-            .await
-            .map_err(|_| AppError::unauthorized("unauthorized"))?;
-        let Some(cookie) = jar.get(SESSION_COOKIE_NAME) else {
-            return Err(AppError::unauthorized("unauthorized"));
+        let token = if let Some(bearer) = extract_bearer_token(&parts.headers) {
+            bearer.to_string()
+        } else {
+            let jar = CookieJar::from_request_parts(parts, state)
+                .await
+                .map_err(|_| AppError::unauthorized("unauthorized"))?;
+            let Some(cookie) = jar.get(SESSION_COOKIE_NAME) else {
+                return Err(AppError::unauthorized("unauthorized"));
+            };
+            cookie.value().to_string()
         };
-        let claims = verify_session_token(&state.config.auth_secret, cookie.value())?;
+
+        let claims = verify_session_token(&state.config.auth_secret, &token)?;
         Ok(AuthUser {
             id: claims.sub,
             email: claims.email,
